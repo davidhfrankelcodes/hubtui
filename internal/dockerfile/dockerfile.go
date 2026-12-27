@@ -1,13 +1,11 @@
-// Package dockerfile reads the FROM instructions of a Dockerfile and
-// rewrites their image references in place. It knows nothing about
-// registries; it only finds what the file says and where.
+// Package dockerfile reads the FROM instructions of a Dockerfile. It knows
+// nothing about registries; it only finds what the file says and where, so
+// that an image can be replaced without touching any other byte.
 package dockerfile
 
 import (
 	"bytes"
-	"cmp"
 	"regexp"
-	"slices"
 	"strings"
 )
 
@@ -21,16 +19,10 @@ type From struct {
 	Platform string
 	// Stage is the AS name; empty when the stage is unnamed.
 	Stage string
-	// Start and End are Image's byte offsets in the source, for Rewrite.
+	// Start and End are Image's byte offsets in the source.
 	// Start is -1 when the reference is split across a line continuation
 	// and cannot be replaced as one span.
 	Start, End int
-}
-
-// Edit replaces the image reference of one From.
-type Edit struct {
-	From  From
-	Image string
 }
 
 // heredocRE finds heredoc openers such as <<EOF, <<-EOF and <<"EOF".
@@ -94,37 +86,6 @@ func Parse(src []byte) []From {
 		i = skipHeredocs(string(logical), lines, i)
 	}
 	return froms
-}
-
-// Rewrite applies edits to src. Edits whose From cannot be rewritten
-// (Start < 0) or no longer matches src are skipped; the result reports
-// how many were applied.
-func Rewrite(src []byte, edits []Edit) ([]byte, int) {
-	var out bytes.Buffer
-	pos, applied := 0, 0
-	for _, e := range sortedEdits(edits) {
-		f := e.From
-		if f.Start < pos || f.End > len(src) || string(src[f.Start:f.End]) != f.Image {
-			continue
-		}
-		out.Write(src[pos:f.Start])
-		out.WriteString(e.Image)
-		pos = f.End
-		applied++
-	}
-	out.Write(src[pos:])
-	return out.Bytes(), applied
-}
-
-func sortedEdits(edits []Edit) []Edit {
-	out := make([]Edit, 0, len(edits))
-	for _, e := range edits {
-		if e.From.Start >= 0 {
-			out = append(out, e)
-		}
-	}
-	slices.SortStableFunc(out, func(a, b Edit) int { return cmp.Compare(a.From.Start, b.From.Start) })
-	return out
 }
 
 type line struct {

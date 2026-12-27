@@ -7,6 +7,22 @@ minor version may change key bindings, flags or the JSON output.
 
 ## [Unreleased]
 
+### Added
+
+- `hubtui check` reads Compose files (names ending in `.yaml` or `.yml`):
+  the images of services and of the `x-` templates they merge, honoring a
+  service's `platform`. `--write` updates them in place, keeping comments,
+  quotes and layout. Images the file builds itself, that use variables or
+  that are written in YAML it cannot safely edit are listed as skipped.
+- `check --json` has a `service` field, empty for Dockerfiles.
+
+### Changed
+
+- `hubtui check` without files also checks the Compose file in the current
+  directory (`compose.yaml`, `compose.yml`, `docker-compose.yml` or
+  `docker-compose.yaml`), so it can now fail, and `--write` can now edit, a
+  file it used to ignore. Name the files to check only those.
+
 ## [0.4.0] - 2026-10-18
 
 ### Added

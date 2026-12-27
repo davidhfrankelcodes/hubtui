@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -272,5 +273,118 @@ func TestCheckDefaultsToDockerfile(t *testing.T) {
 	_, stdout, stderr := runApp(t, resolveFixture(), "check", "--json")
 	if rows := decodeCheck(t, stdout); len(rows) != 1 || rows[0].File != "Dockerfile" {
 		t.Errorf("rows %+v, stderr %s", rows, stderr)
+	}
+}
+
+func writeFile(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(content), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func checkCompose() string {
+	return strings.Join([]string{
+		"x-db: &db",                             // 1
+		"  image: 'postgres:17.4-alpine' # old", // 2 outdated
+		"services:",                             // 3
+		"  db:",                                 // 4
+		"    <<: *db",                           // 5
+		"  arm:",                                // 6
+		"    image: postgres:17.4-alpine",       // 7 outdated, arm64
+		"    platform: linux/arm64",             // 8
+		"  app:",                                // 9
+		"    build: .",                          // 10
+		"    image: me/app",                     // 11 skipped
+		"  var:",                                // 12
+		"    image: postgres:${PG:-17}",         // 13 skipped
+		"  inline: {image: postgres}",           // 14 skipped
+		"  ok:",                                 // 15
+		"    image: \"postgres:17.11-alpine@" + digestFor(3) + "\"", // 16 ok
+		"",
+	}, "\r\n")
+}
+
+func TestCheckComposeWrite(t *testing.T) {
+	src := checkCompose()
+	path := writeFile(t, t.TempDir(), "compose.prod.yml", src)
+	code, stdout, stderr := runApp(t, resolveFixture(), "check", path, "--write", "--json")
+	if code != exitOK || !strings.Contains(stderr, "updated 2 references in "+path) {
+		t.Errorf("exit %d, stderr %q", code, stderr)
+	}
+	type row struct {
+		line                    int
+		service, status, detail string
+	}
+	var got []row
+	for _, r := range decodeCheck(t, stdout) {
+		got = append(got, row{r.Line, r.Service, r.Status, r.Detail})
+	}
+	want := []row{
+		{2, "x-db", "outdated", ""},
+		{7, "arm", "outdated", ""},
+		{11, "app", "skipped", "built by this file"},
+		{13, "var", "skipped", "uses a variable"},
+		{14, "inline", "skipped", "written as an inline {...} mapping"},
+		{16, "ok", "ok", ""},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("rows = %+v\nwant   %+v", got, want)
+	}
+
+	wantFile := strings.Replace(src, "'postgres:17.4-alpine'", "'postgres:17.11-alpine@"+digestFor(3)+"'", 1)
+	wantFile = strings.Replace(wantFile, " postgres:17.4-alpine", " postgres:17.10-alpine@"+digestFor(4), 1)
+	if b, err := os.ReadFile(path); err != nil || string(b) != wantFile {
+		t.Errorf("file after --write (%v):\n%s\nwant:\n%s", err, b, wantFile)
+	}
+}
+
+func TestCheckDefaultFiles(t *testing.T) {
+	compose := "services:\n  db:\n    image: postgres:17.4-alpine\n"
+	tests := []struct {
+		name  string
+		files []string
+		want  []string
+	}{
+		{"both", []string{"Dockerfile", "compose.yaml"}, []string{"Dockerfile", "compose.yaml"}},
+		{"compose only", []string{"docker-compose.yml"}, []string{"docker-compose.yml"}},
+		{"compose's own precedence", []string{"docker-compose.yml", "compose.yml"}, []string{"compose.yml"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, f := range tt.files {
+				content := compose
+				if f == "Dockerfile" {
+					content = "FROM postgres:17.4-alpine\n"
+				}
+				writeFile(t, dir, f, content)
+			}
+			t.Chdir(dir)
+			_, stdout, _ := runApp(t, resolveFixture(), "check", "--json")
+			var got []string
+			for _, r := range decodeCheck(t, stdout) {
+				got = append(got, r.File)
+			}
+			if !slices.Equal(got, tt.want) {
+				t.Errorf("checked %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// A bad file must stop the run before any other file is written.
+func TestCheckUnreadableCompose(t *testing.T) {
+	dir := t.TempDir()
+	docker := writeFile(t, dir, "Dockerfile", "FROM postgres:17.4-alpine\n")
+	bad := writeFile(t, dir, "pod.yaml", "kind: Pod\n")
+	code, stdout, stderr := runApp(t, resolveFixture(), "check", "--write", docker, bad)
+	if code != exitError || stdout != "" || !strings.Contains(stderr, bad) || !strings.Contains(stderr, "no services section") {
+		t.Errorf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	if b, _ := os.ReadFile(docker); string(b) != "FROM postgres:17.4-alpine\n" {
+		t.Errorf("Dockerfile was changed: %s", b)
 	}
 }

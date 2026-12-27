@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/davidhfrankelcodes/hubtui/internal/textedit"
 )
 
 type want struct {
@@ -134,26 +136,17 @@ func TestRewrite(t *testing.T) {
 	if len(froms) != 3 {
 		t.Fatalf("parsed %d FROMs", len(froms))
 	}
-	edits := []Edit{
-		// Out of order on purpose.
-		{From: froms[1], Image: "golang:1.28-alpine@sha256:abc"},
-		{From: froms[0], Image: "golang:1.28-alpine@sha256:abc"},
+	var edits []textedit.Edit
+	for _, f := range froms[:2] {
+		edits = append(edits, textedit.Edit{Start: f.Start, End: f.End, Old: f.Image, New: "golang:1.28-alpine@sha256:abc"})
 	}
-	out, n := Rewrite([]byte(src), edits)
+	out, n := textedit.Apply([]byte(src), edits)
 	want := "FROM --platform=$BUILDPLATFORM golang:1.28-alpine@sha256:abc AS build\r\n" +
 		"RUN <<EOF\nFROM golang:1.27-alpine\nEOF\n" +
 		"FROM \\\n  golang:1.28-alpine@sha256:abc\n" +
 		"FROM alpine # not a comment to docker, but kept as is\n"
 	if string(out) != want || n != 2 {
-		t.Errorf("Rewrite applied %d:\n%s\nwant:\n%s", n, out, want)
-	}
-
-	// A stale edit (the file changed since parsing) is skipped, not applied
-	// at the wrong place.
-	stale := froms[0]
-	stale.Image = "golang:9"
-	if out, n := Rewrite([]byte(src), []Edit{{From: stale, Image: "x"}}); n != 0 || string(out) != src {
-		t.Errorf("stale edit applied: %d\n%s", n, out)
+		t.Errorf("applied %d:\n%s\nwant:\n%s", n, out, want)
 	}
 }
 
@@ -163,9 +156,6 @@ func TestSplitImageIsNotRewritable(t *testing.T) {
 	froms := Parse([]byte(src))
 	if len(froms) != 1 || froms[0].Image != "golang:1.27-alpine" || froms[0].Start != -1 {
 		t.Fatalf("froms = %+v", froms)
-	}
-	if out, n := Rewrite([]byte(src), []Edit{{From: froms[0], Image: "x"}}); n != 0 || string(out) != src {
-		t.Errorf("rewrote a split image: %q", out)
 	}
 }
 
