@@ -14,7 +14,12 @@ minor version may change key bindings, flags or the JSON output.
   service's `platform`. `--write` updates them in place, keeping comments,
   quotes and layout. Images the file builds itself, that use variables or
   that are written in YAML it cannot safely edit are listed as skipped.
-- `check --json` has a `service` field, empty for Dockerfiles.
+- `hubtui check` checks images named by `COPY --from`, and `FROM` lines that
+  use build args, taking each `ARG` at its default. `--write` updates the
+  `ARG` default when only that `FROM` uses it and the result stays
+  overridable with `--build-arg`; otherwise it says what to change by hand.
+- `check --json` has a `service` field, empty for Dockerfiles, and a
+  `resolved` field with the image after expanding build args, or null.
 
 ### Changed
 
@@ -22,6 +27,8 @@ minor version may change key bindings, flags or the JSON output.
   directory (`compose.yaml`, `compose.yml`, `docker-compose.yml` or
   `docker-compose.yaml`), so it can now fail, and `--write` can now edit, a
   file it used to ignore. Name the files to check only those.
+- `FROM` lines with build args used to be skipped; `hubtui check` now exits 1
+  when the image they default to is outdated or unpinned.
 
 ## [0.4.0] - 2026-10-18
 

@@ -15,7 +15,7 @@ type want struct {
 	stage    string
 }
 
-func got(froms []From) []want {
+func got(froms []Ref) []want {
 	var out []want
 	for _, f := range froms {
 		out = append(out, want{f.Line, f.Image, f.Platform, f.Stage})
@@ -168,8 +168,18 @@ func FuzzParse(f *testing.F) {
 	} {
 		f.Add(s)
 	}
+	for _, s := range []string{
+		"ARG A=1 B=\"$A\"\nFROM a:${B:-2}@c\nCOPY --from='d' x y", "ARG A=\\\n1\nFROM $A\nCOPY --from=0 --from= a",
+	} {
+		f.Add(s)
+	}
 	f.Fuzz(func(t *testing.T, src string) {
 		for _, fr := range Parse([]byte(src)) {
+			if edits, err := fr.Edits("a:2@sha256:b"); err == nil {
+				if _, n := textedit.Apply([]byte(src), edits); n != len(edits) {
+					t.Fatalf("%d of %d edits of %q applied", n, len(edits), fr.Image)
+				}
+			}
 			if fr.Start >= 0 && src[fr.Start:fr.End] != fr.Image {
 				t.Fatalf("offsets of %q point at %q", fr.Image, src[fr.Start:fr.End])
 			}
@@ -178,4 +188,109 @@ func FuzzParse(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestParseCopyFrom(t *testing.T) {
+	src := "FROM a AS Build\nCOPY --from=build /x /x\nCOPY --from=0 /x /x\nCOPY --chown=1:1 --from=nginx:1.31 --link /x /x\n" +
+		"FROM b\ncopy \\\n  --from=\"redis:8\" /x /x\nCOPY --from=$X /x /x\nCOPY /y --from=no\nRUN <<EOF\nCOPY --from=no a b\nEOF\n"
+	type ref struct {
+		line         int
+		image, stage string
+		problem      bool
+	}
+	var got []ref
+	for _, r := range Parse([]byte(src)) {
+		got = append(got, ref{r.Line, r.Image, r.Stage, r.Problem != ""})
+		if src[r.Start:r.End] != r.Image {
+			t.Errorf("offsets of %q point at %q", r.Image, src[r.Start:r.End])
+		}
+	}
+	want := []ref{{1, "a", "Build", false}, {4, "nginx:1.31", "Build", false}, {5, "b", "", false}, {7, "redis:8", "", false}, {8, "$X", "", true}}
+	if !slices.Equal(got, want) {
+		t.Errorf("Parse = %+v\nwant    %+v", got, want)
+	}
+}
+
+func TestBuildArgs(t *testing.T) {
+	const pin = "@sha256:new"
+	tests := []struct {
+		name, src string
+		resolved  string // of the last reference
+		problem   string
+		newImage  string
+		want      string // the file after the edits
+		byHand    string
+	}{
+		{
+			name: "version at the end", src: "ARG V=1.27\nFROM golang:${V}\n",
+			resolved: "golang:1.27", newImage: "golang:1.28" + pin, want: "ARG V=1.28" + pin + "\nFROM golang:${V}\n",
+		},
+		{
+			name: "whole image, quoted", src: "# V is the image\r\narg A=x V=\"golang:1.27\"\r\nFROM $V AS b\r\n",
+			resolved: "golang:1.27", newImage: "golang:1.28" + pin, want: "# V is the image\r\narg A=x V=\"golang:1.28" + pin + "\"\r\nFROM $V AS b\r\n",
+		},
+		{
+			name: "digest already on the FROM line", src: "ARG V=1.27\nFROM golang:${V}-alpine@sha256:old\n",
+			resolved: "golang:1.27-alpine@sha256:old", newImage: "golang:1.28-alpine" + pin, want: "ARG V=1.28\nFROM golang:${V}-alpine" + pin + "\n",
+		},
+		{
+			name: "only the digest moved, so sharing is fine", src: "ARG V=1.27\nFROM golang:$V@sha256:old\nARG V\n",
+			resolved: "golang:1.27@sha256:old", newImage: "golang:1.27" + pin, want: "ARG V=1.27\nFROM golang:$V" + pin + "\nARG V\n",
+		},
+		{
+			name: "nowhere for a digest", src: "ARG V=1.27\nFROM golang:${V}-alpine\n",
+			resolved: "golang:1.27-alpine", newImage: "golang:1.28-alpine" + pin, byHand: "ARG V alone",
+		},
+		{
+			name: "used by a stage", src: "ARG V=1.27\nFROM golang:${V}\nARG V\nRUN echo $V\n",
+			resolved: "golang:1.27", newImage: "golang:1.28" + pin, byHand: "used elsewhere",
+		},
+		{
+			name: "chained defaults", src: "ARG V=1.27\nARG I=golang:$V\nFROM $I\n",
+			resolved: "golang:1.27", newImage: "golang:1.28" + pin, byHand: "not a plain value",
+		},
+		{
+			name: "two args", src: "ARG I=golang\nARG V=1.27\nFROM $I:$V\n",
+			resolved: "golang:1.27", newImage: "golang:1.28" + pin, byHand: "single ARG",
+		},
+		{
+			name: "fallback", src: "ARG V\nFROM golang:${V:-1.27}\n",
+			resolved: "golang:1.27", newImage: "golang:1.28" + pin, byHand: "single ARG",
+		},
+		{
+			name: "default wins over fallback", src: "ARG V=1.27\nFROM golang:${V:-1.2}\n",
+			resolved: "golang:1.27", newImage: "golang:1.28" + pin, want: "ARG V=1.28" + pin + "\nFROM golang:${V:-1.2}\n",
+		},
+		{name: "no default", src: "ARG V\nFROM golang:$V\n", problem: "build arg V has no default"},
+		{name: "declared too late", src: "FROM a\nARG V=1\nFROM golang:$V\n", problem: "build arg V has no default"},
+		{name: "odd expression", src: "ARG V=1\nFROM golang:${V%.*}\n", problem: "not supported"},
+		{name: "odd default", src: "ARG V=\"1 2\"\nFROM golang:$V\n", problem: "not a plain value"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			refs := Parse([]byte(tt.src))
+			r := refs[len(refs)-1]
+			if r.Resolved != tt.resolved || !strings.Contains(r.Problem, tt.problem) || (r.Problem == "") != (tt.problem == "") {
+				t.Fatalf("resolved %q, problem %q", r.Resolved, r.Problem)
+			}
+			if tt.problem != "" {
+				return
+			}
+			edits, err := r.Edits(tt.newImage)
+			if tt.byHand != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.byHand) {
+					t.Errorf("edits %+v, err %v; want %q", edits, err, tt.byHand)
+				}
+				return
+			}
+			out, _ := textedit.Apply([]byte(tt.src), edits)
+			if err != nil || string(out) != tt.want {
+				t.Errorf("err %v, file:\n%s\nwant:\n%s", err, out, tt.want)
+			}
+			// What docker will read must be exactly the new image.
+			if refs := Parse(out); refs[len(refs)-1].Resolved != tt.newImage {
+				t.Errorf("now resolves to %q, want %q", refs[len(refs)-1].Resolved, tt.newImage)
+			}
+		})
+	}
 }
