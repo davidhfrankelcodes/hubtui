@@ -388,3 +388,36 @@ func TestCheckUnreadableCompose(t *testing.T) {
 		t.Errorf("Dockerfile was changed: %s", b)
 	}
 }
+
+func TestCheckBuildArgsAndCopy(t *testing.T) {
+	src := "ARG PG=17.4-alpine\nARG V=17.4\nFROM postgres:${PG} AS db\nFROM postgres:${V}-alpine\n" +
+		"COPY --from=db /a /a\nCOPY --from=postgres:17.4-alpine /b /b\n"
+	path := writeDockerfile(t, src)
+	code, stdout, stderr := runApp(t, resolveFixture(), "check", path, "--write", "--json")
+	// Line 4 has no place for a digest, so it is left and the run fails.
+	if code != exitError || !strings.Contains(stderr, "updated 2 references") || !strings.Contains(stderr, path+":4: ") {
+		t.Errorf("exit %d, stderr %q", code, stderr)
+	}
+	pinned := "postgres:17.11-alpine@" + digestFor(3)
+	rows := decodeCheck(t, stdout)
+	if len(rows) != 3 {
+		t.Fatalf("rows = %+v", rows)
+	}
+	for i, line := range []int{3, 4, 6} {
+		r := rows[i]
+		if r.Line != line || r.Status != "outdated" || r.Suggested == nil || *r.Suggested != pinned {
+			t.Errorf("row %d = %+v", i, r)
+		}
+		if (r.Resolved != nil) != (line != 6) || r.Resolved != nil && *r.Resolved != "postgres:17.4-alpine" {
+			t.Errorf("row %d resolved = %v", i, r.Resolved)
+		}
+	}
+	if !strings.HasPrefix(rows[1].Detail, "by hand: ") {
+		t.Errorf("detail = %q", rows[1].Detail)
+	}
+	want := strings.Replace(src, "PG=17.4-alpine", "PG=17.11-alpine@"+digestFor(3), 1)
+	want = strings.Replace(want, "--from=postgres:17.4-alpine", "--from="+pinned, 1)
+	if b, err := os.ReadFile(path); err != nil || string(b) != want {
+		t.Errorf("file (%v):\n%s\nwant:\n%s", err, b, want)
+	}
+}
