@@ -10,15 +10,18 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/davidhfrankelcodes/hubtui/internal/compose"
 	"github.com/davidhfrankelcodes/hubtui/internal/dockerfile"
 	"github.com/davidhfrankelcodes/hubtui/internal/format"
 	"github.com/davidhfrankelcodes/hubtui/internal/hub"
+	"github.com/davidhfrankelcodes/hubtui/internal/textedit"
 )
 
 const checkSynopsis = `Usage: hubtui check [file ...] [--major | --minor] [--write] [--table | --json]
 
-Checks the FROM lines of Dockerfiles (./Dockerfile by default; - reads
-stdin). Each image is reported as ok, outdated (a newer tag in its version
+Checks the images in Dockerfiles (FROM lines) and Compose files (names ending
+in .yaml or .yml). Without files it checks ./Dockerfile and ./compose.yaml or
+its older names, whichever exist; - reads a Dockerfile from stdin. Each image is reported as ok, outdated (a newer tag in its version
 line, as resolve --latest finds), moved (its tag now points elsewhere),
 unpinned (no digest) or single-arch (pinned to one platform's image), with
 the pinned reference to use instead. Exits 1 when anything needs updating or
@@ -26,7 +29,7 @@ could not be checked, so it can gate CI. --write updates the files in place.
 
 `
 
-// Statuses check adds to hub's for FROM lines it does not look up.
+// Statuses check adds to hub's for images it does not look up.
 const (
 	statusSkipped = "skipped"
 	statusError   = "error"
@@ -34,9 +37,11 @@ const (
 
 // checkJSON is a public interface for scripts, like the shapes in json.go.
 type checkJSON struct {
-	File     string `json:"file"`
-	Line     int    `json:"line"`
+	File string `json:"file"`
+	Line int    `json:"line"`
+	// Stage is set for Dockerfiles, Service for Compose files.
 	Stage    string `json:"stage"`
+	Service  string `json:"service"`
 	Platform string `json:"platform"`
 	// Image is the reference as written in the file.
 	Image  string `json:"image"`
@@ -50,10 +55,20 @@ type checkJSON struct {
 	Partial bool   `json:"partial"`
 }
 
-// checkRow is one FROM line and what became of it.
+// checkImage is one image reference in a file of either kind.
+type checkImage struct {
+	line           int
+	image          string
+	platform       string
+	stage, service string
+	skip           string // why not to look it up; empty to check it
+	start, end     int    // byte offsets of image; start is -1 when it cannot be replaced
+}
+
+// checkRow is one image reference and what became of it.
 type checkRow struct {
 	checkJSON
-	from dockerfile.From
+	from checkImage
 }
 
 func (r checkRow) needsChange() bool {
@@ -63,6 +78,7 @@ func (r checkRow) needsChange() bool {
 type checkFile struct {
 	path    string // "-" for stdin
 	src     []byte
+	images  []checkImage
 	rows    []checkRow
 	display string
 }
@@ -85,7 +101,7 @@ func (a *app) runCheck(ctx context.Context, args []string) int {
 		return a.usageError(fs, "check: --major and --minor cannot be used together")
 	}
 	if len(paths) == 0 {
-		paths = []string{"Dockerfile"}
+		paths = defaultCheckPaths()
 	}
 	for _, p := range paths {
 		if p == "-" && *write {
@@ -105,15 +121,11 @@ func (a *app) runCheck(ctx context.Context, args []string) int {
 	c := checker{ctx: ctx, reg: a.registry, line: hub.LineOptions{CrossMajor: *major, SameMinor: *minor}, seen: map[string]checkOutcome{}}
 	partial := false
 	for _, f := range files {
-		stages := map[string]bool{}
-		for _, from := range dockerfile.Parse(f.src) {
-			row := c.check(from, stages)
+		for _, img := range f.images {
+			row := c.check(img)
 			row.File = f.display
 			partial = partial || row.Partial
 			f.rows = append(f.rows, row)
-			if from.Stage != "" {
-				stages[strings.ToLower(from.Stage)] = true
-			}
 		}
 	}
 	if partial {
@@ -129,7 +141,7 @@ func (a *app) runCheck(ctx context.Context, args []string) int {
 		}
 		for _, r := range f.rows {
 			if *write {
-				failed = failed || r.Status == statusError || r.Suggested != nil && r.from.Start < 0
+				failed = failed || r.Status == statusError || r.Suggested != nil && r.from.start < 0
 			} else {
 				failed = failed || r.needsChange()
 			}
@@ -157,34 +169,122 @@ func (a *app) readCheckFile(path string) (*checkFile, error) {
 		if err != nil {
 			return nil, fmt.Errorf("reading stdin: %w", err)
 		}
-		return &checkFile{path: path, src: src, display: "stdin"}, nil
+		return &checkFile{path: path, src: src, images: dockerfileImages(src), display: "stdin"}, nil
 	}
 	// The error already names the file: "open Dockerfile: no such file".
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	return &checkFile{path: path, src: src, display: path}, nil
+	f := &checkFile{path: path, src: src, display: path}
+	if !isComposePath(path) {
+		f.images = dockerfileImages(src)
+		return f, nil
+	}
+	if f.images, err = composeImages(src); err != nil {
+		return nil, fmt.Errorf("reading %s: %w", path, err)
+	}
+	return f, nil
+}
+
+// defaultCheckPaths is what docker build and docker compose would read in
+// the current directory.
+func defaultCheckPaths() []string {
+	exists := func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}
+	var paths []string
+	if exists("Dockerfile") {
+		paths = append(paths, "Dockerfile")
+	}
+	// Compose uses the first of these it finds.
+	for _, p := range []string{"compose.yaml", "compose.yml", "docker-compose.yml", "docker-compose.yaml"} {
+		if exists(p) {
+			paths = append(paths, p)
+			break
+		}
+	}
+	if len(paths) == 0 {
+		return []string{"Dockerfile"} // for its "no such file" error
+	}
+	return paths
+}
+
+func isComposePath(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".yaml", ".yml":
+		return true
+	}
+	return false
+}
+
+func dockerfileImages(src []byte) []checkImage {
+	var out []checkImage
+	stages := map[string]bool{}
+	for _, f := range dockerfile.Parse(src) {
+		img := checkImage{
+			line: f.Line, image: f.Image, platform: f.Platform, stage: f.Stage,
+			start: f.Start, end: f.End,
+		}
+		switch {
+		case strings.EqualFold(f.Image, "scratch"):
+			img.skip = "scratch is not an image"
+		case stages[strings.ToLower(f.Image)]:
+			img.skip = "an earlier build stage"
+		case strings.Contains(f.Image, "$"):
+			img.skip = "uses a build arg"
+		}
+		if f.Stage != "" {
+			stages[strings.ToLower(f.Stage)] = true
+		}
+		out = append(out, img)
+	}
+	return out
+}
+
+func composeImages(src []byte) ([]checkImage, error) {
+	images, err := compose.Parse(src)
+	if err != nil {
+		return nil, err
+	}
+	var out []checkImage
+	for _, c := range images {
+		img := checkImage{
+			line: c.Line, image: c.Image, platform: c.Platform, service: c.Service,
+			skip: c.Problem, start: c.Start, end: c.End,
+		}
+		switch {
+		case c.Built:
+			img.skip = "built by this file"
+		case img.skip == "" && strings.Contains(c.Image, "$"):
+			img.skip = "uses a variable"
+		}
+		out = append(out, img)
+	}
+	return out, nil
 }
 
 // writeCheckFile replaces each suggested image in place and leaves every
 // other byte alone. The rename makes the update all or nothing.
 func (a *app) writeCheckFile(f *checkFile) error {
-	var edits []dockerfile.Edit
+	var edits []textedit.Edit
 	for _, r := range f.rows {
 		if r.Suggested == nil {
 			continue
 		}
-		if r.from.Start < 0 {
+		if r.from.start < 0 {
 			_, _ = fmt.Fprintf(a.stderr, "hubtui: %s:%d: image is split across lines; update it by hand\n", f.display, r.Line)
 			continue
 		}
-		edits = append(edits, dockerfile.Edit{From: r.from, Image: *r.Suggested})
+		edits = append(edits, textedit.Edit{
+			Start: r.from.start, End: r.from.end, Old: r.from.image, New: *r.Suggested,
+		})
 	}
 	if len(edits) == 0 {
 		return nil
 	}
-	out, n := dockerfile.Rewrite(f.src, edits)
+	out, n := textedit.Apply(f.src, edits)
 	if err := writeFileAtomic(f.path, out); err != nil {
 		return err
 	}
@@ -225,33 +325,28 @@ type checkOutcome struct {
 	err error
 }
 
-// checker looks each distinct reference up once, however many FROM lines
-// and files repeat it.
+// checker looks each distinct reference up once, however many lines and
+// files repeat it.
 type checker struct {
 	ctx context.Context
 	reg hub.Registry
-	// line is the version-line scope; Platform is set per FROM line.
+	// line is the version-line scope; Platform is set per image.
 	line hub.LineOptions
 	seen map[string]checkOutcome
 }
 
-func (c *checker) check(from dockerfile.From, stages map[string]bool) checkRow {
+func (c *checker) check(from checkImage) checkRow {
 	row := checkRow{from: from, checkJSON: checkJSON{
-		Line: from.Line, Stage: from.Stage, Platform: from.Platform, Image: from.Image,
+		Line: from.line, Stage: from.stage, Service: from.service, Platform: from.platform, Image: from.image,
 	}}
 	skip := func(why string) checkRow {
 		row.Status, row.Detail = statusSkipped, why
 		return row
 	}
-	switch {
-	case strings.EqualFold(from.Image, "scratch"):
-		return skip("scratch is not an image")
-	case stages[strings.ToLower(from.Image)]:
-		return skip("an earlier build stage")
-	case strings.Contains(from.Image, "$"):
-		return skip("uses a build arg")
+	if from.skip != "" {
+		return skip(from.skip)
 	}
-	ref, err := hub.ParseReference(from.Image)
+	ref, err := hub.ParseReference(from.image)
 	switch {
 	case errors.Is(err, hub.ErrNotDockerHub):
 		return skip("not on docker hub")
@@ -264,10 +359,10 @@ func (c *checker) check(from dockerfile.From, stages map[string]bool) checkRow {
 		ref.Tag = "latest" // what docker pulls
 	}
 
-	// A variable platform ($BUILDPLATFORM) is only known at build time.
+	// A variable platform ($BUILDPLATFORM) is only known when docker runs.
 	var platform string
-	if from.Platform != "" && !strings.Contains(from.Platform, "$") {
-		platform = strings.ToLower(from.Platform)
+	if from.platform != "" && !strings.Contains(from.platform, "$") {
+		platform = strings.ToLower(from.platform)
 	}
 	key := strings.Join([]string{ref.Repo.String(), ref.Tag, ref.Digest, platform}, " ")
 	out, ok := c.seen[key]
@@ -295,7 +390,7 @@ func (c *checker) check(from dockerfile.From, stages map[string]bool) checkRow {
 	}
 	// Keep the name as the file writes it (docker.io/library/postgres
 	// stays that way); only the tag and digest change.
-	suggested := imageName(from.Image) + strings.TrimPrefix(pinned, ref.Repo.String())
+	suggested := imageName(from.image) + strings.TrimPrefix(pinned, ref.Repo.String())
 	row.Suggested = &suggested
 	return row
 }
